@@ -1,0 +1,182 @@
+import os
+import json
+import re
+import asyncio
+import pandas as pd
+
+from deep_translator import GoogleTranslator
+from dotenv import load_dotenv
+from django.http import JsonResponse
+from django.views.decorators.csrf import csrf_exempt
+
+from langchain.prompts import PromptTemplate
+from langchain_community.document_loaders import WebBaseLoader
+from langchain_community.vectorstores import FAISS
+from langchain_text_splitters import RecursiveCharacterTextSplitter
+from langchain_google_genai import ChatGoogleGenerativeAI
+from langchain_huggingface import HuggingFaceEmbeddings
+
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.metrics.pairwise import cosine_similarity
+
+# === Load API Key ===
+load_dotenv()
+API_KEY = os.getenv("API_KEY")
+
+# === Constants ===
+DATA_FILE = 'data_store.json'
+LANGUAGE_FILE = './language_code.csv'
+SIMILARITY_THRESHOLD = 0.8
+
+# === Utility: Preprocess text ===
+def preprocess_text(text):
+    text = text.lower()
+    text = re.sub(r'[^\w\s]', '', text)
+    text = ' '.join(text.split())
+    return text
+
+# === Utility: Load stored Q&A data ===
+def load_data():
+    if os.path.exists(DATA_FILE):
+        with open(DATA_FILE, 'r', encoding='utf-8') as f:
+            return json.load(f)
+    return {}
+
+# === Utility: Save data ===
+def save_data(data):
+    with open(DATA_FILE, 'w', encoding='utf-8') as f:
+        json.dump(data, f, ensure_ascii=False, indent=4)
+
+# === Utility: Find similar question using TF-IDF and cosine similarity ===
+vectorizer = TfidfVectorizer()
+def find_similar_question(user_input, stored_data, similarity_threshold=SIMILARITY_THRESHOLD):
+    if not stored_data:
+        return None
+
+    processed_input = preprocess_text(user_input)
+    stored_questions = list(stored_data.keys())
+    if not stored_questions:
+        return None
+
+    corpus = [processed_input] + [preprocess_text(q) for q in stored_questions]
+    tfidf_matrix = vectorizer.fit_transform(corpus)
+    similarities = cosine_similarity(tfidf_matrix[0:1], tfidf_matrix[1:])
+
+    max_similarity = similarities.max()
+    if max_similarity >= similarity_threshold:
+        idx = similarities.argmax()
+        return stored_questions[idx]
+    return None
+
+# === Utility: Load language code CSV ===
+async def get_language_data():
+    return pd.read_csv(LANGUAGE_FILE)
+
+# === Utility: Load a webpage and return documents ===
+async def load_document(link):
+    try:
+        loop = asyncio.get_event_loop()
+        return await loop.run_in_executor(None, WebBaseLoader(link).load)
+    except Exception as e:
+        print(f"Failed to load {link}: {e}")
+        return None
+
+# === Main Logic: Generate or retrieve response, translate it ===
+async def scrap_response(question, la_code):
+    data_store = load_data()
+
+    if question in data_store:
+        response_in_english = data_store[question]
+    else:
+        # Scrape and generate new answer
+        links = ["https://website.rbi.org.in/en/web/rbi"]
+        tasks = [load_document(link) for link in links]
+        results = await asyncio.gather(*tasks)
+
+        documents = []
+        for docs in results:
+            if docs:
+                documents.extend(RecursiveCharacterTextSplitter(
+                    chunk_size=1500, chunk_overlap=200).split_documents(docs))
+
+        embeddings = HuggingFaceEmbeddings(model_name='all-MiniLM-L6-v2')
+        vectordb = FAISS.from_documents(documents, embeddings)
+        retriever = vectordb.as_retriever()
+
+        prompt_template = """
+        You are an expert compliance assistant. Your task is to provide quick and accurate answers to regulatory compliance questions.
+        Use the provided tools to retrieve relevant documents and respond based on the retrieved information.
+        
+        If you cannot find the answer in the documents, mention that and suggest checking the official website.
+        
+        Always include a relevant link at the end if found.
+        Question: {input}
+        {agent_scratchpad}
+        """
+
+        prompt = PromptTemplate(
+            input_variables=["input", "agent_scratchpad"],
+            template=prompt_template
+        )
+
+        llm = ChatGoogleGenerativeAI(
+            model="gemini-2.0-flash-lite",
+            google_api_key=API_KEY,
+            temperature=0.1
+        )
+
+        final_prompt = prompt.format(input=question, agent_scratchpad="")
+        response = llm.invoke(final_prompt)
+        response_in_english = response.content
+
+        # Store it
+        data_store[question] = response_in_english
+        save_data(data_store)
+
+    # Translate to target language
+    translated = await asyncio.get_event_loop().run_in_executor(
+        None, GoogleTranslator(source='auto', target=la_code).translate, response_in_english
+    )
+    return translated
+
+# === API Endpoint: Business User Handler ===
+@csrf_exempt
+async def business_user(request):
+    if request.method != "POST":
+        return JsonResponse({"message": "Use POST method with a question."})
+
+    try:
+        data = json.loads(request.body)
+        language = data.get("language")
+        question = data.get("question")
+
+        if not question:
+            return JsonResponse({"error": "Missing 'question' in request"}, status=400)
+        if not language:
+            return JsonResponse({"error": "Missing 'language' in request"}, status=400)
+
+        # Get language code
+        df = await get_language_data()
+        result = df[df["Language"].str.lower() == language.lower()]
+        if result.empty:
+            return JsonResponse({"error": "Unsupported language"}, status=400)
+        la_code = result['Code'].values[0]
+
+        # Check for existing similar question
+        stored_data = load_data()
+        similar_question = find_similar_question(question, stored_data)
+
+        if similar_question:
+            response_in_english = stored_data[similar_question]
+            translated = await asyncio.get_event_loop().run_in_executor(
+                None, GoogleTranslator(source='auto', target=la_code).translate, response_in_english
+            )
+        else:
+            translated = await scrap_response(question, la_code)
+
+        return JsonResponse({
+            "text_response": translated
+        }, status=201)
+
+    except Exception as e:
+        return JsonResponse({"error": str(e)}, status=500)
